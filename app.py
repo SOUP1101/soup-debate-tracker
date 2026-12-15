@@ -210,8 +210,11 @@ def todo_view():
     rows=read('todo')
     if rows is None:return
     show_notice('todo')
-    a,b,c=st.columns(3)
-    for col,status in zip((a,b,c),STATUSES):col.metric(status,sum(r['status']==status for r in rows))
+    # Completed tasks remain in the database and backups, but never clutter this queue.
+    active_statuses = ['Open', 'In Progress']
+    rows = [r for r in rows if r['status'] in active_statuses]
+    a,b=st.columns(2)
+    for col,status in zip((a,b),active_statuses):col.metric(status,sum(r['status']==status for r in rows))
     with st.expander('Add a research task',expanded=not rows):
         with st.form('todo_new_'+str(st.session_state.get('todo_new_epoch',0)),clear_on_submit=False):
             claim=st.text_area('What evidence do we need?',placeholder='Describe the argument or claim to investigate.')
@@ -225,15 +228,15 @@ def todo_view():
                 except Exception as exc:fail('todo',exc); st.rerun()
     a,b,c=st.columns([2,2,2])
     q=a.text_input('Search tasks',placeholder='Claim, topic, name…',key='todo_search')
-    statuses=b.multiselect('Status',STATUSES,default=['Open','In Progress'],key='todo_status_filter')
+    statuses=b.multiselect('Status',active_statuses,default=active_statuses,key='todo_active_status_filter')
     priorities=c.multiselect('Priority',PRIORITIES,key='todo_priority_filter')
     filtered=filter_rows(rows,q,FIELDS['todo'])
     if statuses:filtered=[r for r in filtered if r['status'] in statuses]
     if priorities:filtered=[r for r in filtered if r['priority'] in priorities]
     filtered.sort(key=lambda r:(STATUSES.index(r['status']),PRIORITIES.index(r['priority']),r['topic'].casefold(),r['claim'].casefold()))
-    st.caption(f'{len(filtered)} of {len(rows)} tasks · Edit status, priority, or assignee directly. Clear the status filter to see all tasks.')
+    st.caption(f'{len(filtered)} of {len(rows)} active tasks · Edit status, priority, or assignee directly. Clear the status filter to see all active tasks.')
     editable_table('todo',filtered)
-    st.info('To attach completed research to a task, use the Add Research tab. The task becomes Done only after the evidence is saved successfully.')
+    st.caption('After saving your evidence in Add research, set the task status to Done. It will disappear from this queue and remain in the CSV backup.')
     delete_panel('todo',filtered)
     st.caption('Last checked: '+datetime.now().strftime('%H:%M:%S')+' (server time)')
 
@@ -241,13 +244,9 @@ def todo_view():
 def add_view():
     st.subheader('Add research')
     show_notice('add')
-    rows=read('research'); tasks=read('todo')
-    if rows is None or tasks is None:return
-    choices={r['id']:r for r in tasks if r['status']!='Done'}
-    chosen=st.selectbox('Link to a to-do task (optional)',list(choices),index=None,format_func=lambda x:choices[x]['claim'][:100]+' · '+x[:6],key='link_task')
-    linked=choices.get(chosen)
-    # Keep the form stable while the user works, but refresh defaults when a different task is chosen.
-    token=str(chosen or 'new')+'_'+str(st.session_state.get('add_epoch',0))
+    rows=read('research')
+    if rows is None:return
+    token='standalone_'+str(st.session_state.get('add_epoch',0))
     def remember(label, field, default=''):
         vals=sorted({r[field] for r in rows if r[field]},key=str.casefold)
         if default and default not in vals:vals.insert(0,default)
@@ -256,16 +255,16 @@ def add_view():
                             accept_new_options=True,key=token+'_'+field) or ''
     with st.form('research_new_'+token,clear_on_submit=False):
         a,b=st.columns(2)
-        with a:topic=remember('Debate topic','topic',linked['topic'] if linked else '')
-        with b:researcher=remember('Researcher name','researcher',linked['assignee'] if linked else '')
+        with a:topic=remember('Debate topic','topic')
+        with b:researcher=remember('Researcher name','researcher')
         source=remember('Source / citation','source')
-        summary=st.text_area('Key summary / arguments',value=linked['claim'] if linked else '',height=160,key=token+'_summary')
+        summary=st.text_area('Key summary / arguments',height=160,key=token+'_summary')
         url_value=st.text_input('Evidence URL (optional)',key=token+'_url')
         printed=st.checkbox('Already printed',key=token+'_printed')
         if st.form_submit_button('Save to research log',type='primary'):
             try:
-                db.add('research',dict(topic=topic,researcher=researcher,source=source,summary=summary,url=url_value,printed=printed),task=linked)
-                notice('add','success','Research saved.'+(' Linked task marked Done.' if linked else ''))
+                db.add('research',dict(topic=topic,researcher=researcher,source=source,summary=summary,url=url_value,printed=printed))
+                notice('add','success','Research saved.')
                 st.session_state['add_epoch']=st.session_state.get('add_epoch',0)+1
                 st.rerun()
             except Exception as exc:
@@ -309,6 +308,27 @@ def backup_view():
     st.subheader('Backup & recovery')
     st.info('Download both CSV files regularly and keep copies outside this website. Restoring a file adds missing records and skips matching IDs; it never replaces an existing record.')
     show_notice('backup')
+    with st.expander('Reopen a completed task (optional)'):
+        query=st.text_input('Search completed tasks by claim, topic or assignee',key='reopen_query')
+        if query.strip():
+            completed=read('todo')
+            if completed is not None:
+                matches=filter_rows([r for r in completed if r['status']=='Done'],query,('claim','topic','assignee'))
+                if not matches:
+                    st.info('No matching completed tasks.')
+                else:
+                    options={r['id']:r for r in matches}
+                    selected=st.selectbox('Choose a task to reopen',list(options),index=None,
+                        format_func=lambda x:options[x]['claim'][:100]+' · '+(options[x]['topic'] or 'No topic')+' · '+x[:6],key='reopen_id')
+                    if selected in options and st.button('Return to to-do queue',key='reopen_task'):
+                        r=options[selected]
+                        try:
+                            db.edit_many('todo',[(r['id'],r['version'],{'status':'In Progress' if r['assignee'] else 'Open'})])
+                            notice('backup','success','Task reopened.'); st.rerun()
+                        except Exception as exc:
+                            fail('backup',exc); st.rerun()
+        else:
+            st.caption('Search only if you need to recover a task that was marked Done.')
     for kind,label,filename in [('research','Research log','research_log.csv'),('todo','To-do list','todo_list.csv')]:
         st.markdown('**'+label+'**')
         rows=read(kind)
